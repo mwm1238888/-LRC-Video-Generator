@@ -4,9 +4,9 @@
 import subprocess
 import os
 import sys
-import tempfile
 import shlex
 import re
+import tempfile
 from pathlib import Path
 from dataclasses import dataclass, field
 from typing import List, Tuple
@@ -16,6 +16,7 @@ from animations import (
     BACKGROUND_ANIMATIONS, TEXT_ANIMATIONS, COVER_ANIMATIONS,
     GENERATIVE_BACKGROUND_ANIMATIONS
 )
+from logger import log_ffmpeg_command, log_error, log_event
 
 # [新增] 使用 dataclass 封装所有参数，提高代码可读性和类型安全性
 @dataclass
@@ -114,6 +115,16 @@ def _build_filter_complex(params: VideoGenParams, lrc_data: List, is_preview: bo
     # 构建滤镜链
     filters = []
     bg_filter_str = BACKGROUND_ANIMATIONS[params.background_anim](W=W, H=H, FPS=FPS, duration=params.duration)
+
+    # 音频波形背景：需要引用音频输入流
+    if params.background_anim == "音频波形":
+        if not is_preview:
+            # 生成式背景下音频输入固定为索引 1
+            bg_filter_str = bg_filter_str.replace("[AUDIO_STREAM]", "[1:a]")
+        else:
+            # 预览模式无音频输入，用 anullsrc 生成静音供 showwaves 使用
+            bg_filter_str = "anullsrc=r=60:d=1[null_audio];" + bg_filter_str.replace("[AUDIO_STREAM]", "[null_audio]")
+
     if is_generative_bg:
         filters.append(f"{bg_filter_str}[base_bg]")
     else:
@@ -139,12 +150,18 @@ def _build_filter_complex(params: VideoGenParams, lrc_data: List, is_preview: bo
             outline_width=params.outline_width
         )
 
-    final_chain = f"[final_bg]{text_filter_str},format=yuv420p"
+    if text_filter_str:
+        final_chain = f"[final_bg]{text_filter_str},format=yuv420p"
+    else:
+        final_chain = f"[final_bg]format=yuv420p"
     if is_preview:
         filters.append(f"{final_chain},select='eq(n\\,{int(params.preview_time * FPS)})'[v]")
     else:
         filters.append(f"{final_chain}[v]")
-    return ";".join(filters)
+    
+    result = ";".join(filters)
+    log_event(f"滤镜构建完成: {len(result)} 字符, 背景={params.background_anim}, 歌词={params.text_anim}")
+    return result
 
 def _get_visible_lyrics(lyrics_with_ends: List, params: VideoGenParams, is_preview: bool) -> List:
     """根据是否为预览模式，筛选出需要渲染的歌词以优化性能。"""
@@ -158,10 +175,6 @@ def _get_visible_lyrics(lyrics_with_ends: List, params: VideoGenParams, is_previ
         params.logger.status_update("预览模式: 当前时间点无歌词。")
         return []
 
-    if params.text_anim == "淡入淡出":
-        params.logger.status_update("预览模式: 淡入淡出，只加载1行歌词。")
-        return [lyrics_with_ends[current_lyric_index]]
-
     if params.text_anim == "滚动列表":
         window_size = 7
         start_idx = max(0, current_lyric_index - window_size)
@@ -169,6 +182,10 @@ def _get_visible_lyrics(lyrics_with_ends: List, params: VideoGenParams, is_previ
         visible_lyrics = lyrics_with_ends[start_idx:end_idx]
         params.logger.status_update(f"预览模式: 滚动列表，加载了 {len(visible_lyrics)} 行歌词。")
         return visible_lyrics
+
+    # 其他动画都是单行效果，预览只加载当前行
+    params.logger.status_update("预览模式: 只加载1行歌词。")
+    return [lyrics_with_ends[current_lyric_index]]
 
     return lyrics_with_ends
 
@@ -194,7 +211,12 @@ def _run_ffmpeg_process(command: List[str], logger, duration: float = 0):
                 logger.progress_update(percent)
     else:
         stdout, _ = process.communicate()
-        if stdout: logger.status_update(stdout)
+        if stdout:
+            logger.status_update(stdout)
+            # 检查 FFmpeg stderr 中是否有错误
+            err_lines = [l for l in stdout.splitlines() if 'error' in l.lower() or 'failed' in l.lower()]
+            if err_lines:
+                log_event("FFmpeg 输出中发现疑似错误:\n" + "\n".join(err_lines[-10:]))
 
     process.wait()
     if process.returncode != 0:
@@ -202,9 +224,16 @@ def _run_ffmpeg_process(command: List[str], logger, duration: float = 0):
 
 def _process_media(params: VideoGenParams, is_preview: bool = False):
     """统一处理视频生成和预览的通用函数。"""
-    temp_filter_file = None
     try:
         logger = params.logger
+        mode = "预览" if is_preview else "视频生成"
+        log_event(f"======== {mode} 开始 ========")
+        log_event(f"参数: 背景={params.background_anim}, 歌词={params.text_anim}, 封面={params.cover_anim}")
+        log_event(f"文件: 音频={params.audio_path}, LRC={params.lrc_path}")
+        log_event(f"图像: 背景={params.background_path}, 封面={params.cover_path}")
+        log_event(f"字体: 主={params.font_primary}({params.font_size_primary}pt), 副={params.font_secondary}({params.font_size_secondary}pt)")
+        log_event(f"颜色: 主={params.color_primary}, 副={params.color_secondary}, 描边={params.outline_color}({params.outline_width}px)")
+
         ffprobe_path = get_ffmpeg_probe_path(params.ffmpeg_path)
         params.duration = _get_media_duration(ffprobe_path, params.audio_path, logger)
 
@@ -213,6 +242,7 @@ def _process_media(params: VideoGenParams, is_preview: bool = False):
             lrc_data, _ = parse_bilingual_lrc_with_metadata(f.read())
         if not lrc_data:
             raise ValueError("LRC文件解析失败或内容为空。")
+        log_event(f"解析了 {len(lrc_data)} 行歌词")
 
         # [修复] 1. 统一构建所有输入
         command_inputs = ['-i', str(params.cover_path)]
@@ -226,16 +256,34 @@ def _process_media(params: VideoGenParams, is_preview: bool = False):
             command_inputs.extend(['-i', str(params.audio_path)])
             audio_map_str = f'-map {audio_input_idx}:a'
 
-        # 2. 构建滤镜并写入临时文件
+        # 2. 构建滤镜
         full_filter_complex_string = _build_filter_complex(params, lrc_data, is_preview)
-        with tempfile.NamedTemporaryFile(mode='w', suffix=".txt", delete=False, encoding='utf-8') as f:
-            f.write(full_filter_complex_string)
-            temp_filter_file = f.name
-            logger.status_update(f"已生成临时滤镜脚本: {temp_filter_file}")
+        logger.status_update(f"已构建滤镜图")
 
-        # [修复] 3. 使用包含所有输入的 `command_inputs` 构建命令
+        # 确保输出目录存在（修复预览帧 FFmpeg "No such file or directory" 错误）
+        output_path = params.output_image_path if is_preview else params.output_path
+        output_dir = os.path.dirname(str(output_path))
+        os.makedirs(output_dir, exist_ok=True)
+
+        # 3. 使用包含所有输入的 `command_inputs` 构建命令
         command_base = [params.ffmpeg_path, '-y', *command_inputs]
-        command_filters = ['-filter_complex_script', temp_filter_file]
+
+        # 当滤镜字符串过长时（超过 Windows 命令行 32767 字符限制），
+        # 使用 -filter_complex_script 从临时文件读取滤镜，避免命令行溢出
+        # 阈值设为 20000：滤镜 + 其余参数（路径、编码器等 ~2000 字符）
+        # + subprocess 拼接转义开销，确保总命令行远低于 32767
+        filter_script_file = None
+        FILTER_COMPLEX_THRESHOLD = 20000
+        if len(full_filter_complex_string) > FILTER_COMPLEX_THRESHOLD:
+            filter_script_file = tempfile.NamedTemporaryFile(
+                mode='w', suffix='.txt', delete=False, encoding='utf-8'
+            )
+            filter_script_file.write(full_filter_complex_string)
+            filter_script_file.close()
+            command_filters = ['-filter_complex_script', filter_script_file.name]
+            logger.status_update(f"滤镜字符串过长({len(full_filter_complex_string)}字符)，已写入临时文件: {filter_script_file.name}")
+        else:
+            command_filters = ['-filter_complex', full_filter_complex_string]
 
         if is_preview:
             command = [*command_base, *command_filters, '-map', '[v]', '-vframes', '1', str(params.output_image_path)]
@@ -253,16 +301,23 @@ def _process_media(params: VideoGenParams, is_preview: bool = False):
                 '-r', str(60), '-t', str(params.duration), str(params.output_path)
             ]
 
-        _run_ffmpeg_process(command, logger, params.duration if not is_preview else 0)
+        context = "预览" if is_preview else "视频生成"
+        log_ffmpeg_command(command, context=context)
+        try:
+            _run_ffmpeg_process(command, logger, params.duration if not is_preview else 0)
+        finally:
+            if filter_script_file is not None:
+                try:
+                    os.unlink(filter_script_file.name)
+                except OSError:
+                    pass
         logger.status_update("处理成功完成。")
+        if not is_preview:
+            log_event(f"视频已输出: {params.output_path}")
 
-    finally:
-        if temp_filter_file and os.path.exists(temp_filter_file):
-            try:
-                os.remove(temp_filter_file)
-                logger.status_update(f"已清理临时文件: {temp_filter_file}")
-            except OSError as e:
-                logger.status_update(f"清理临时文件失败: {e}")
+    except Exception as e:
+        log_error(e, context="预览" if is_preview else "视频生成")
+        raise
 
 def create_karaoke_video(params: VideoGenParams):
     """创建卡拉OK视频的入口函数。"""

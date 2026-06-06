@@ -1,0 +1,24 @@
+{
+    "version": 1.1,
+    "file_paths": {
+        "audio": "C:/Users/mwm12/Downloads/荒原狼 (1).mp3",
+        "cover": "C:/Users/mwm12/Desktop/steppenwolf_bg.png",
+        "lrc": "C:/Users/mwm12/Downloads/荒原狼rap.lrc",
+        "background": "C:/Users/mwm12/Desktop/douyin_bg.png"
+    },
+    "settings": {
+        "font_primary": "simhei.ttf",
+        "font_secondary": "msyh.ttc",
+        "font_size_primary": 48,
+        "font_size_secondary": 42,
+        "color_primary": "#09061a",
+        "color_secondary": "#5a5663",
+        "outline_color": "#3e3a49",
+        "outline_width": 3,
+        "ffmpeg_path": "ffmpeg",
+        "background_anim": "静态模糊",
+        "text_anim": "淡入淡出",
+        "cover_anim": "唱片旋转",
+        "hw_accel": "NVIDIA (h264_nvenc)"
+    }
+}

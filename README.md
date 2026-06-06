@@ -1,3 +1,31 @@
+# LRC Video Generator (增强版)
+
+> 🎵 基于 [SkyDream01/LRC-Video-Generator](https://github.com/SkyDream01/LRC-Video-Generator)（原作者: TenSin，MIT License）二次开发
+
+## ✨ 新增功能
+
+**3 种背景动画：**
+- 音频波形 — 实时音频波形可视化叠加背景
+- 粒子飘浮 — 柔光粒子随机飘浮梦幻氛围
+- 色彩循环 — 三通道独立 sin 函数暗色调循环渐变
+
+**3 种歌词动画：**
+- 卡拉OK填色 — 双层 drawtext 渐进点亮效果
+- 霓虹拖尾 — 当前行发光脉冲 + 前一行残影渐隐
+- 打字机出场 — 逐字阻尼振荡弹跳入场
+
+**Bug 修复：**
+- 修复预览模式滤镜字符串超长导致 WinError 206 崩溃
+- 修复发光脉冲动画 hex 颜色截断导致 FFmpeg EINVAL
+- 修复滚动列表动画输出目录不存在及滤镜膨胀问题
+
+**架构改进：**
+- `filter_complex_script` 自动切换阈值降为 20000 字符
+- 音频波形背景支持 `[AUDIO_STREAM]` 占位符动态替换
+- PIL 预生成粒子 PNG 避免 geq 表达式膨胀
+
+---
+
 # LRC Video Generator (歌词视频生成器)
 
 
@@ -141,6 +169,7 @@ LRC-Video-Generator/
 
 
 本项目的源代码采用 **MIT License** 进行许可。详情请参阅项目根目录下的 `LICENSE` 文件。
+增强版修改部分同样基于 MIT License，由 mwm1238888 维护。
 
 
 

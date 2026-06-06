@@ -9,6 +9,7 @@ from pathlib import Path
 from PySide6.QtCore import QThread, Signal
 from PySide6.QtGui import QPixmap
 from video_processor import create_karaoke_video, create_preview_frame, VideoGenParams
+from logger import log_error, log_event
 import os
 
 class QtProglogLogger:
@@ -101,16 +102,18 @@ class VideoWorker(QThread):
         """
         try:
             start_time = time.time()
+            log_event("开始生成视频")
             logger = QtProglogLogger(self, start_time)
             self.params.logger = logger
             create_karaoke_video(params=self.params)
+            log_event("视频生成完成")
             self.finished.emit("成功！视频已生成。")
         # [优化] 捕获更具体的异常
         except (subprocess.CalledProcessError, ValueError, FileNotFoundError) as e:
-            traceback.print_exc()
+            log_error(e, context="视频生成")
             self.finished.emit(f"发生错误: {e}")
         except Exception as e:
-            traceback.print_exc()
+            log_error(e, context="视频生成")
             self.finished.emit(f"发生未知错误: {e}")
 
 
@@ -130,6 +133,7 @@ class PreviewWorker(QThread):
         线程执行体。调用 create_preview_frame 函数生成预览。
         """
         try:
+            log_event(f"开始预览 @ {self.params.preview_time:.1f}s")
             logger = QtProglogLogger(self, time.time())
             self.params.logger = logger
             
@@ -143,11 +147,12 @@ class PreviewWorker(QThread):
             if pixmap.isNull():
                  self.finished.emit(QPixmap(), "生成的预览图片无效或无法加载。")
             else:
+                log_event(f"预览完成: {output_path}")
                 self.finished.emit(pixmap, "")
         # [优化] 捕获更具体的异常
         except (subprocess.CalledProcessError, ValueError, FileNotFoundError) as e:
-            traceback.print_exc()
+            log_error(e, context="预览")
             self.finished.emit(QPixmap(), f"生成预览时发生错误: {e}")
         except Exception as e:
-            traceback.print_exc()
+            log_error(e, context="预览")
             self.finished.emit(QPixmap(), f"生成预览时发生未知错误: {e}")

@@ -4,6 +4,9 @@
 定义了用于生成视频背景、歌词和专辑封面动画的FFmpeg滤镜函数。
 每个函数都接受一个 duration 参数，以便于实现与时间相关的动画。
 """
+import os
+import random
+import tempfile
 from functools import lru_cache
 
 # --- 背景动画 ---
@@ -18,7 +21,7 @@ def get_static_background_filter(W, H, FPS, duration):
     """
     total_frames = int(duration * FPS) if duration > 0 else 1
     return (
-        f"scale={W}:-1,crop={W}:{H},boxblur=20:5,"
+        f"scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},boxblur=20:5,"
         f"zoompan=z=1:d={total_frames}:s={W}x{H}:fps={FPS}"
     )
 
@@ -78,7 +81,7 @@ def get_wave_blur_background_filter(W, H, FPS, duration):
     low_chroma_radius = chroma_radius / scale_down_factor
 
     return (
-        f"scale={low_W}:-1,crop={low_W}:{low_H},"
+        f"scale={low_W}:{low_H}:force_original_aspect_ratio=increase,crop={low_W}:{low_H},"
         f"zoompan=z=1:d={total_frames}:s={low_W}x{low_H}:fps={FPS},"
         f"geq='{geq_expr}',"
         f"boxblur={low_luma_radius}:{low_chroma_radius},"
@@ -215,6 +218,133 @@ def get_list_text_animation(lyrics_with_ends, font_primary_escaped, font_size_pr
 
     return ",".join(drawtext_filters)
 
+def get_bounce_scale_text_animation(lyrics_with_ends, font_primary_escaped, font_size_primary, color_primary_ffmpeg,
+                                     font_secondary_escaped, font_size_secondary, color_secondary_ffmpeg,
+                                     outline_color_ffmpeg, outline_width):
+    """缩放弹跳：歌词入场时从小放大再回弹到正常大小。"""
+    BOUNCE_DURATION = 0.6
+    W, H = 1920, 1080
+
+    drawtext_filters = []
+    for start, end, primary_text, secondary_text in lyrics_with_ends:
+        enable_expr = f"'between(t,{start},{end})'"
+        # 弹跳缩放：entry阶段字体从0.3放大到1.2再回弹到1.0
+        t_local = f"(t-{start})"
+        bounce = f"if(lt({t_local},{BOUNCE_DURATION}),1-exp(-8*{t_local})*cos(14*{t_local})*0.7,1)"
+        bounce_fs_primary = f"({font_size_primary}*{bounce})"
+        bounce_fs_secondary = f"({font_size_secondary}*{bounce})"
+        # 透明度：配合缩放渐显
+        alpha_expr = f"'clip({t_local}/0.25,0,1)'"
+
+        x_pos = f"'(W/2.618) + (W*1.618/2.618 - text_w)/2'"
+
+        if primary_text:
+            y_pos_primary = f"'H/2 - ({bounce_fs_primary}*1.5)'"
+            drawtext_filters.append(
+                f"drawtext="
+                f"fontfile='{font_primary_escaped}':text='{_clean_text(primary_text)}':fontsize='{bounce_fs_primary}':"
+                f"fontcolor={color_primary_ffmpeg}:bordercolor={outline_color_ffmpeg}:borderw={outline_width}:"
+                f"x={x_pos}:y={y_pos_primary}:alpha={alpha_expr}:enable={enable_expr}"
+            )
+        if secondary_text:
+            y_pos_secondary = f"'H/2 + ({bounce_fs_secondary}*0.5)'"
+            drawtext_filters.append(
+                f"drawtext="
+                f"fontfile='{font_secondary_escaped}':text='{_clean_text(secondary_text)}':fontsize='{bounce_fs_secondary}':"
+                f"fontcolor={color_secondary_ffmpeg}:bordercolor={outline_color_ffmpeg}:borderw={outline_width}:"
+                f"x={x_pos}:y={y_pos_secondary}:alpha={alpha_expr}:enable={enable_expr}"
+            )
+
+    return ",".join(drawtext_filters)
+
+
+def get_glow_pulse_text_animation(lyrics_with_ends, font_primary_escaped, font_size_primary, color_primary_ffmpeg,
+                                   font_secondary_escaped, font_size_secondary, color_secondary_ffmpeg,
+                                   outline_color_ffmpeg, outline_width):
+    """发光脉冲：使用 shadowcolor 实现光晕，alpha 正弦波动模拟呼吸效果。"""
+    W, H = 1920, 1080
+    PULSE_SPEED = 1.8
+    FADE_DUR = 0.4
+
+    def _hex_to_shadow(hex_color, alpha):
+        """将 hex 颜色转为 shadowcolor 格式：color@alpha"""
+        c = hex_color.replace('0x', '', 1)
+        return f"{c}@{alpha}"
+
+    glow_alpha = 0.4  # 光晕基础透明度
+
+    drawtext_filters = []
+    for start, end, primary_text, secondary_text in lyrics_with_ends:
+        enable_expr = f"'between(t,{start},{end})'"
+        pulse = f"(0.7+0.3*sin(t*{PULSE_SPEED}*2*PI))"
+        fade_in = f"clip((t-{start})/{FADE_DUR},0,1)"
+        alpha_expr = f"'({fade_in}*{pulse})'"
+
+        x_pos = f"'(W/2.618) + (W*1.618/2.618 - text_w)/2'"
+
+        prim_shadow = _hex_to_shadow(color_primary_ffmpeg, glow_alpha)
+        sec_shadow = _hex_to_shadow(color_secondary_ffmpeg, glow_alpha)
+
+        if primary_text:
+            y_primary = f"'H/2 - ({font_size_primary}*1.5)'"
+            drawtext_filters.append(
+                f"drawtext="
+                f"fontfile='{font_primary_escaped}':text='{_clean_text(primary_text)}':fontsize={font_size_primary}:"
+                f"fontcolor={color_primary_ffmpeg}:bordercolor={outline_color_ffmpeg}:borderw={outline_width}:"
+                f"shadowcolor={prim_shadow}:shadowx=0:shadowy=0:"
+                f"x={x_pos}:y={y_primary}:alpha={alpha_expr}:enable={enable_expr}"
+            )
+        if secondary_text:
+            y_secondary = f"'H/2 + ({font_size_secondary}*0.5)'"
+            drawtext_filters.append(
+                f"drawtext="
+                f"fontfile='{font_secondary_escaped}':text='{_clean_text(secondary_text)}':fontsize={font_size_secondary}:"
+                f"fontcolor={color_secondary_ffmpeg}:bordercolor={outline_color_ffmpeg}:borderw={outline_width}:"
+                f"shadowcolor={sec_shadow}:shadowx=0:shadowy=0:"
+                f"x={x_pos}:y={y_secondary}:alpha={alpha_expr}:enable={enable_expr}"
+            )
+
+    return ",".join(drawtext_filters)
+
+
+def get_swing_text_animation(lyrics_with_ends, font_primary_escaped, font_size_primary, color_primary_ffmpeg,
+                              font_secondary_escaped, font_size_secondary, color_secondary_ffmpeg,
+                              outline_color_ffmpeg, outline_width):
+    """左右摇摆：歌词从左侧荡入，像钟摆一样摇摆后停在中央。"""
+    W, H = 1920, 1080
+    SWING_DURATION = 1.2  # 摇摆持续时长
+
+    drawtext_filters = []
+    for start, end, primary_text, secondary_text in lyrics_with_ends:
+        enable_expr = f"'between(t,{start},{end})'"
+        t_local = f"(t-{start})"
+        # 阻尼振荡：exp(-4t) * sin(12t) * 偏移量
+        swing_offset = f"if(lt({t_local},{SWING_DURATION}),exp(-4*{t_local})*sin(12*{t_local})*({W}*0.4),0)"
+        # 入场淡入
+        alpha_expr = f"'clip({t_local}/0.3,0,1)'"
+
+        x_pos = f"'(W/2.618) + (W*1.618/2.618 - text_w)/2 + ({swing_offset})'"
+
+        if primary_text:
+            y_pos_primary = f"'H/2 - ({font_size_primary}*1.5)'"
+            drawtext_filters.append(
+                f"drawtext="
+                f"fontfile='{font_primary_escaped}':text='{_clean_text(primary_text)}':fontsize={font_size_primary}:"
+                f"fontcolor={color_primary_ffmpeg}:bordercolor={outline_color_ffmpeg}:borderw={outline_width}:"
+                f"x={x_pos}:y={y_pos_primary}:alpha={alpha_expr}:enable={enable_expr}"
+            )
+        if secondary_text:
+            y_pos_secondary = f"'H/2 + ({font_size_secondary}*0.5)'"
+            drawtext_filters.append(
+                f"drawtext="
+                f"fontfile='{font_secondary_escaped}':text='{_clean_text(secondary_text)}':fontsize={font_size_secondary}:"
+                f"fontcolor={color_secondary_ffmpeg}:bordercolor={outline_color_ffmpeg}:borderw={outline_width}:"
+                f"x={x_pos}:y={y_pos_secondary}:alpha={alpha_expr}:enable={enable_expr}"
+            )
+
+    return ",".join(drawtext_filters)
+
+
 # --- 专辑封面动画 ---
 
 def get_static_cover_animation_filter(duration):
@@ -323,22 +453,379 @@ def get_vinyl_record_animation_filter(duration):
     full_chain = prepare_inputs + apply_effects
     return full_chain.replace(";", ",")
 
+# --- 新增：生成式背景动画（3种） ---
+
+def get_audio_waveform_background_filter(W, H, FPS, duration):
+    """
+    音频波形背景：使用 FFmpeg showwaves 从音频流生成波形图，
+    叠加在暗色背景上，波形半透明弱化处理，位于画面下半部。
+    使用 [AUDIO_STREAM] 占位符，由 video_processor.py 替换为实际音频流。
+    """
+    wave_h = 300  # 波形区域高度
+    return (
+        f"nullsrc=s={W}x{H}:r={FPS}:d={duration},format=rgba,"
+        f"geq=r='22':g='22':b='36':a='255'[bg_wf];"
+        f"[AUDIO_STREAM]showwaves=s={W}x{wave_h}:mode=line:"
+        f"colors=0x5a5663@0.25|0x3e3a49@0.15|0x4a4456@0.2:rate=60,"
+        f"format=rgba,colorkey=black:0.01:0.1[waves];"
+        f"[bg_wf][waves]overlay=x=0:y='main_h-overlay_h-100'"
+    )
+
+
+# 粒子飘浮缓存
+_particle_cache = {}
+
+def _get_or_generate_particles(W, H):
+    """生成粒子光斑 PNG 图片（缓存复用）。"""
+    cache_key = (W, H)
+    if cache_key in _particle_cache:
+        path = _particle_cache[cache_key]
+        if os.path.exists(path):
+            return path
+
+    try:
+        from PIL import Image, ImageDraw
+    except ImportError:
+        raise ImportError("粒子飘浮动画需要 Pillow 库，请执行: pip install Pillow")
+
+    random.seed(42)
+    img = Image.new('RGBA', (W, H), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+
+    # 暖金、淡紫、柔蓝三色调色板
+    palettes = [
+        [(255, 210, 140), (255, 185, 110), (240, 165, 90)],   # 暖金
+        [(185, 160, 235), (165, 140, 215), (145, 120, 195)],   # 淡紫
+        [(140, 185, 240), (120, 165, 220), (100, 145, 200)],   # 柔蓝
+    ]
+
+    for _ in range(45):
+        palette = random.choice(palettes)
+        base_color = random.choice(palette)
+        cx = random.randint(30, W - 30)
+        cy = random.randint(30, H - 30)
+        radius = random.randint(4, 10)
+        max_alpha = random.randint(140, 220)
+        # 绘制柔光粒子（多层同心圆模拟发光）
+        for r_offset in range(radius, 0, -1):
+            fade = 1.0 - (radius - r_offset) / radius * 0.6
+            alpha = int(max_alpha * fade)
+            r, g, b = base_color
+            draw.ellipse(
+                [cx - r_offset, cy - r_offset, cx + r_offset, cy + r_offset],
+                fill=(r, g, b, alpha)
+            )
+
+    fd, path = tempfile.mkstemp(suffix='.png', prefix='lrc_particles_')
+    os.close(fd)
+    img.save(path, 'PNG')
+    _particle_cache[cache_key] = path
+    return path
+
+
+def get_particle_float_background_filter(W, H, FPS, duration):
+    """
+    粒子飘浮背景：预生成粒子 PNG 图片，通过 zoompan 缓慢平移制造飘浮感，
+    叠加在暗色基底上。
+    """
+    particle_img = _get_or_generate_particles(W, H)
+    # 转义路径中的反斜杠和冒号
+    img_path_escaped = particle_img.replace('\\', '/').replace(':', '\\\\:')
+    total_frames = int(duration * FPS) if duration > 0 else 1
+
+    return (
+        f"nullsrc=s={W}x{H}:r={FPS}:d={duration},format=rgba,"
+        f"geq=r='18':g='16':b='28':a='255'[bg_pf];"
+        f"movie='{img_path_escaped}':f=image2,loop=1,"
+        f"zoompan=z='1.03+0.008*sin(T*0.25)':"
+        f"x='iw/2-iw/(2*z)+60*sin(T*0.15)':"
+        f"y='ih/2-ih/(2*z)+40*cos(T*0.19)':"
+        f"d={total_frames}:s={W}x{H}:fps={FPS}[particles];"
+        f"[bg_pf][particles]overlay=x=0:y=0:format=auto"
+    )
+
+
+def get_color_cycle_background_filter(W, H, FPS, duration):
+    """
+    色彩循环渐变背景：R/G/B 通道各自用不同周期和相位的 sin 函数，
+    产生暗色调平滑循环渐变，叠加 boxblur 柔光扩散。
+    """
+    scale_down = 4
+    lW, lH = W // scale_down, H // scale_down
+    # R/G/B 各自独立 phase，产生丰富的色彩循环
+    r_expr = f"'64+64*sin(T*0.3+PI*0)'"
+    g_expr = f"'20+30*sin(T*0.3+PI*2/3)'"
+    b_expr = f"'80+60*sin(T*0.3+PI*4/3)'"
+    return (
+        f"nullsrc=s={lW}x{lH}:r={FPS}:d={duration},format=rgba,"
+        f"geq=r={r_expr}:g={g_expr}:b={b_expr}:a='255',"
+        f"boxblur=15:10,"
+        f"scale=w={W}:h={H}:flags=spline"
+    )
+
+
+# --- 新增：歌词动画（3种） ---
+
+def get_karaoke_fill_text_animation(lyrics_with_ends, font_primary_escaped, font_size_primary,
+                                     color_primary_ffmpeg, font_secondary_escaped, font_size_secondary,
+                                     color_secondary_ffmpeg, outline_color_ffmpeg, outline_width):
+    """
+    卡拉OK填色：双层 drawtext 叠层实现渐进点亮效果。
+    底层用副色显示完整文本，顶层用主色 + shadowcolor 发光，
+    alpha 在句首从 0 渐变为 1，视觉上接近"从暗到亮逐渐点亮"。
+    """
+    W, H = 1920, 1080
+    FILL_FACTOR = 0.75  # 填色占整句时长的比例
+    FADE_DUR = 0.3
+    dim_color = "0x5a5663"  # 底层暗灰色
+
+    def _hex_to_shadow(hex_color, alpha):
+        c = hex_color.replace('0x', '', 1)
+        return f"{c}@{alpha}"
+
+    glow_alpha = 0.35
+
+    drawtext_filters = []
+    for start, end, primary_text, secondary_text in lyrics_with_ends:
+        enable_expr = f"'between(t,{start},{end})'"
+        lyric_dur = end - start
+        fill_dur = max(lyric_dur * FILL_FACTOR, 0.1)
+        # 顶层主色 alpha：从 0 渐变到 1
+        fill_alpha = f"'clip((t-{start})/{fill_dur},0,1)'"
+        # 句末淡出
+        fade_out = f"'clip(({end}-t)/{FADE_DUR},0,1)'"
+        x_pos = f"'(W/2.618) + (W*1.618/2.618 - text_w)/2'"
+
+        prim_shadow = _hex_to_shadow(color_primary_ffmpeg, glow_alpha)
+        sec_shadow = _hex_to_shadow(color_secondary_ffmpeg, glow_alpha)
+
+        if primary_text:
+            clean_primary = _clean_text(primary_text)
+            y_primary = f"'H/2 - ({font_size_primary}*1.5)'"
+            # 底层：副色全显
+            drawtext_filters.append(
+                f"drawtext=fontfile='{font_primary_escaped}':text='{clean_primary}':"
+                f"fontsize={font_size_primary}:fontcolor={dim_color}:"
+                f"bordercolor={outline_color_ffmpeg}:borderw={outline_width}:"
+                f"x={x_pos}:y={y_primary}:alpha={fade_out}:enable={enable_expr}"
+            )
+            # 顶层：主色渐进点亮 + shadowcolor 发光
+            drawtext_filters.append(
+                f"drawtext=fontfile='{font_primary_escaped}':text='{clean_primary}':"
+                f"fontsize={font_size_primary}:fontcolor={color_primary_ffmpeg}:"
+                f"bordercolor={outline_color_ffmpeg}:borderw={outline_width}:"
+                f"shadowcolor={prim_shadow}:shadowx=0:shadowy=0:"
+                f"x={x_pos}:y={y_primary}:alpha='({fill_alpha}*{fade_out})':enable={enable_expr}"
+            )
+        if secondary_text:
+            clean_secondary = _clean_text(secondary_text)
+            y_secondary = f"'H/2 + ({font_size_secondary}*0.5)'"
+            drawtext_filters.append(
+                f"drawtext=fontfile='{font_secondary_escaped}':text='{clean_secondary}':"
+                f"fontsize={font_size_secondary}:fontcolor={dim_color}:"
+                f"bordercolor={outline_color_ffmpeg}:borderw={outline_width}:"
+                f"x={x_pos}:y={y_secondary}:alpha={fade_out}:enable={enable_expr}"
+            )
+            drawtext_filters.append(
+                f"drawtext=fontfile='{font_secondary_escaped}':text='{clean_secondary}':"
+                f"fontsize={font_size_secondary}:fontcolor={color_secondary_ffmpeg}:"
+                f"bordercolor={outline_color_ffmpeg}:borderw={outline_width}:"
+                f"shadowcolor={sec_shadow}:shadowx=0:shadowy=0:"
+                f"x={x_pos}:y={y_secondary}:alpha='({fill_alpha}*{fade_out})':enable={enable_expr}"
+            )
+
+    return ",".join(drawtext_filters)
+
+
+def get_neon_trail_text_animation(lyrics_with_ends, font_primary_escaped, font_size_primary,
+                                   color_primary_ffmpeg, font_secondary_escaped, font_size_secondary,
+                                   color_secondary_ffmpeg, outline_color_ffmpeg, outline_width):
+    """
+    霓虹拖尾：当前行发光脉冲全亮 + 前一行残影渐隐。
+    残影 alpha 从 0.3 渐变到 0，0.8s 内完全消失，位置略偏移。
+    """
+    W, H = 1920, 1080
+    PULSE_SPEED = 1.8
+    FADE_DUR = 0.4
+    TRAIL_DURATION = 0.8
+    TRAIL_MAX_ALPHA = 0.25
+    TRAIL_Y_OFFSET = 8  # 残影向下偏移像素
+
+    def _hex_to_shadow(hex_color, alpha):
+        c = hex_color.replace('0x', '', 1)
+        return f"{c}@{alpha}"
+
+    glow_alpha = 0.4
+
+    drawtext_filters = []
+    for i, (start, end, primary_text, secondary_text) in enumerate(lyrics_with_ends):
+        enable_expr = f"'between(t,{start},{end})'"
+        pulse = f"(0.7+0.3*sin(t*{PULSE_SPEED}*2*PI))"
+        fade_in = f"clip((t-{start})/{FADE_DUR},0,1)"
+        alpha_expr = f"'({fade_in}*{pulse})'"
+        x_pos = f"'(W/2.618) + (W*1.618/2.618 - text_w)/2'"
+
+        prim_shadow = _hex_to_shadow(color_primary_ffmpeg, glow_alpha)
+        sec_shadow = _hex_to_shadow(color_secondary_ffmpeg, glow_alpha)
+
+        # --- 当前行：发光脉冲 ---
+        if primary_text:
+            y_primary = f"'H/2 - ({font_size_primary}*1.5)'"
+            drawtext_filters.append(
+                f"drawtext=fontfile='{font_primary_escaped}':text='{_clean_text(primary_text)}':"
+                f"fontsize={font_size_primary}:fontcolor={color_primary_ffmpeg}:"
+                f"bordercolor={outline_color_ffmpeg}:borderw={outline_width}:"
+                f"shadowcolor={prim_shadow}:shadowx=0:shadowy=0:"
+                f"x={x_pos}:y={y_primary}:alpha={alpha_expr}:enable={enable_expr}"
+            )
+        if secondary_text:
+            y_secondary = f"'H/2 + ({font_size_secondary}*0.5)'"
+            drawtext_filters.append(
+                f"drawtext=fontfile='{font_secondary_escaped}':text='{_clean_text(secondary_text)}':"
+                f"fontsize={font_size_secondary}:fontcolor={color_secondary_ffmpeg}:"
+                f"bordercolor={outline_color_ffmpeg}:borderw={outline_width}:"
+                f"shadowcolor={sec_shadow}:shadowx=0:shadowy=0:"
+                f"x={x_pos}:y={y_secondary}:alpha={alpha_expr}:enable={enable_expr}"
+            )
+
+        # --- 前一行残影：alpha 从 TRAIL_MAX_ALPHA 渐变到 0 ---
+        if i > 0:
+            prev_primary = lyrics_with_ends[i - 1][2]
+            prev_secondary = lyrics_with_ends[i - 1][3]
+            trail_enable = f"'between(t,{start},{start}+{TRAIL_DURATION})'"
+            trail_alpha = f"'clip(({start}+{TRAIL_DURATION}-t)/{TRAIL_DURATION},0,{TRAIL_MAX_ALPHA})'"
+
+            if prev_primary:
+                y_prev_primary = f"'H/2 - ({font_size_primary}*1.5) + {TRAIL_Y_OFFSET}'"
+                trail_prim_color = "0x5a5663"
+                drawtext_filters.append(
+                    f"drawtext=fontfile='{font_primary_escaped}':text='{_clean_text(prev_primary)}':"
+                    f"fontsize={font_size_primary}:fontcolor={trail_prim_color}:"
+                    f"bordercolor={outline_color_ffmpeg}:borderw={outline_width}:"
+                    f"x={x_pos}:y={y_prev_primary}:alpha={trail_alpha}:enable={trail_enable}"
+                )
+            if prev_secondary:
+                y_prev_secondary = f"'H/2 + ({font_size_secondary}*0.5) + {TRAIL_Y_OFFSET}'"
+                trail_sec_color = "0x4a4656"
+                drawtext_filters.append(
+                    f"drawtext=fontfile='{font_secondary_escaped}':text='{_clean_text(prev_secondary)}':"
+                    f"fontsize={font_size_secondary}:fontcolor={trail_sec_color}:"
+                    f"bordercolor={outline_color_ffmpeg}:borderw={outline_width}:"
+                    f"x={x_pos}:y={y_prev_secondary}:alpha={trail_alpha}:enable={trail_enable}"
+                )
+
+    return ",".join(drawtext_filters)
+
+
+def get_typewriter_text_animation(lyrics_with_ends, font_primary_escaped, font_size_primary,
+                                   color_primary_ffmpeg, font_secondary_escaped, font_size_secondary,
+                                   color_secondary_ffmpeg, outline_color_ffmpeg, outline_width):
+    """
+    打字机出场：每句歌词逐字弹入，每个字符有阻尼振荡弹跳效果，
+    弹跳结束后短暂停留，句末整体淡出。
+    中文字符宽度估算为 fontsize，ASCII 字符宽度为 fontsize * 0.55。
+    """
+    W, H = 1920, 1080
+    CHAR_DELAY = 0.05     # 字符间延迟（秒）
+    BOUNCE_DURATION = 0.35
+    FADE_DUR = 0.25
+
+    def _is_cjk(ch):
+        cp = ord(ch)
+        return (0x4E00 <= cp <= 0x9FFF or 0x3000 <= cp <= 0x303F
+                or 0xFF00 <= cp <= 0xFFEF or 0x3400 <= cp <= 0x4DBF)
+
+    def _char_width(ch, fs):
+        return fs if _is_cjk(ch) else int(fs * 0.55)
+
+    def _build_char_drawtexts(text, font_escaped, font_size, color_ffmpeg, base_y_template, start, end):
+        """为一段文本生成逐字 drawtext 滤镜列表。"""
+        filters = []
+        if not text:
+            return filters
+
+        total_w = sum(_char_width(c, font_size) for c in text)
+        base_x = (W / 2.618) + (W * 1.618 / 2.618 - total_w) / 2
+
+        cum_x = base_x
+        for ci, ch in enumerate(text):
+            cw = _char_width(ch, font_size)
+            # 字符绝对 x 位置
+            char_x = int(cum_x)
+            cum_x += cw
+            t_char = start + ci * CHAR_DELAY
+
+            # 弹跳缩放：阻尼振荡，exp(-10t) * cos(16t) 产生弹入效果
+            bounce = (
+                f"if(lt(t,{t_char}),1,"
+                f"if(lt(t,{t_char}+{BOUNCE_DURATION}),"
+                f"1+0.35*exp(-10*(t-{t_char}))*abs(cos(16*(t-{t_char}))),"
+                f"1))"
+            )
+            fs_expr = f"({font_size}*{bounce})"
+            # 透明度：字符出现后 0.06s 内渐显
+            char_alpha = f"clip((t-{t_char})/0.06,0,1)"
+            # 句末淡出
+            fade_out = f"clip(({end}-t)/{FADE_DUR},0,1)"
+            alpha_expr = f"'({char_alpha}*{fade_out})'"
+            enable_expr = f"'between(t,{start},{end})'"
+
+            y_expr = base_y_template.format(fs_expr=fs_expr)
+            clean_ch = _clean_text(ch)
+
+            filters.append(
+                f"drawtext=fontfile='{font_escaped}':text='{clean_ch}':"
+                f"fontsize='{fs_expr}':fontcolor={color_ffmpeg}:"
+                f"bordercolor={outline_color_ffmpeg}:borderw={outline_width}:"
+                f"x={char_x}:y={y_expr}:alpha={alpha_expr}:enable={enable_expr}"
+            )
+        return filters
+
+    drawtext_filters = []
+    for start, end, primary_text, secondary_text in lyrics_with_ends:
+        # 主歌词
+        if primary_text:
+            y_primary_tpl = f"'H/2 - ({{fs_expr}}*1.5)'"
+            drawtext_filters.extend(
+                _build_char_drawtexts(primary_text, font_primary_escaped, font_size_primary,
+                                      color_primary_ffmpeg, y_primary_tpl, start, end)
+            )
+        # 次要歌词
+        if secondary_text:
+            y_secondary_tpl = f"'H/2 + ({{fs_expr}}*0.5)'"
+            drawtext_filters.extend(
+                _build_char_drawtexts(secondary_text, font_secondary_escaped, font_size_secondary,
+                                      color_secondary_ffmpeg, y_secondary_tpl, start, end)
+            )
+
+    return ",".join(drawtext_filters)
+
+
 # --- 定义动画预设字典 ---
 
 # 生成式背景动画（不需要输入图像）
-GENERATIVE_BACKGROUND_ANIMATIONS = {"渐变波浪"}
+GENERATIVE_BACKGROUND_ANIMATIONS = {"渐变波浪", "音频波形", "粒子飘浮", "色彩循环"}
 
 # 所有背景动画
 BACKGROUND_ANIMATIONS = {
     "静态模糊": get_static_background_filter,
     "渐变波浪": get_gradient_wave_background_filter,
-    "波浪模糊": get_wave_blur_background_filter,  
+    "波浪模糊": get_wave_blur_background_filter,
+    "音频波形": get_audio_waveform_background_filter,
+    "粒子飘浮": get_particle_float_background_filter,
+    "色彩循环": get_color_cycle_background_filter,
 }
 
 # 歌词动画
 TEXT_ANIMATIONS = {
     "淡入淡出": get_slide_and_fade_text_animation,
     "滚动列表": get_list_text_animation,
+    "缩放弹跳": get_bounce_scale_text_animation,
+    "发光脉冲": get_glow_pulse_text_animation,
+    "左右摇摆": get_swing_text_animation,
+    "卡拉OK填色": get_karaoke_fill_text_animation,
+    "霓虹拖尾": get_neon_trail_text_animation,
+    "打字机出场": get_typewriter_text_animation,
 }
 
 # 封面动画
